@@ -1,0 +1,72 @@
+services:
+  # VPN gateway. All traffic for the "spotify" service below is routed
+  # through this container's network namespace, so nothing leaves the
+  # host except through Windscribe.
+  gluetun:
+    image: qmcgaw/gluetun:latest
+    container_name: gluetun
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    environment:
+      - VPN_SERVICE_PROVIDER=windscribe
+      - VPN_TYPE=openvpn
+      - OPENVPN_USER=${WINDSCRIBE_USER}
+      - OPENVPN_PASSWORD=${WINDSCRIBE_PASSWORD}
+      - SERVER_REGIONS=${WINDSCRIBE_REGION:-India}
+      - SERVER_CITIES=${WINDSCRIBE_CITY:-}
+      # Allow traffic to private/LAN addresses (needed for audio to reach the
+      # host's PulseAudio over TCP). Internet traffic still goes VPN-only.
+      - FIREWALL_OUTBOUND_SUBNETS=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
+      # Uncomment to see connection logs while debugging:
+      # - LOG_LEVEL=debug
+    ports:
+      # Published here (not on the spotify service) because spotify
+      # uses network_mode: service:gluetun and shares this netns.
+      - "6080:6080"   # noVNC web UI -> open http://localhost:6080 in a browser
+    # Defined here rather than on the spotify service because containers
+    # joining this network namespace share gluetun's /etc/hosts (Docker
+    # forbids extra_hosts on network_mode: service:... containers).
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "https://ipinfo.io/ip"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+  # Spotify desktop client running headless inside a virtual display,
+  # exposed over noVNC. Has no network stack of its own - it borrows
+  # gluetun's, so it can only reach the internet through the VPN.
+  spotify:
+    build:
+      context: ./spotify
+      args:
+        PUID: ${PUID:-1000}
+        PGID: ${PGID:-1000}
+    container_name: spotify
+    network_mode: "service:gluetun"
+    shm_size: "1gb"
+    # Docker's default seccomp profile is known to crash newer Chromium/CEF
+    # renderer subprocesses (blocked syscalls -> instant renderer death ->
+    # window never maps). Relaxing it for this container fixes that. Note
+    # this weakens syscall filtering for THIS container only.
+    security_opt:
+      - seccomp=unconfined
+    depends_on:
+      gluetun:
+        condition: service_healthy
+    environment:
+      # Audio goes to the HOST's PulseAudio/PipeWire over TCP. Docker Desktop
+      # runs containers in a VM, so unix-socket passthrough can't work; TCP can.
+      # Requires a one-time command on the host - see README "Audio" section.
+      - PULSE_SERVER=tcp:host.docker.internal:4713
+    volumes:
+      - spotify-config:/home/spotify/.config/spotify
+    restart: unless-stopped
+
+volumes:
+  spotify-config:
